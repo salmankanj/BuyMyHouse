@@ -1,0 +1,121 @@
+version: "3.9"
+name: buy-my-house
+
+services:
+  sql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: sql
+    environment:
+      - ACCEPT_EULA=Y
+      - MSSQL_SA_PASSWORD=Your_strong_Password123
+    ports: ["1433:1433"]
+    healthcheck:
+      test: ["CMD", "/opt/mssql-tools18/bin/sqlcmd", "-S", "localhost", "-U", "sa", "-P", "Your_strong_Password123", "-C", "-Q", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  sql-init:
+      image: mcr.microsoft.com/mssql-tools:latest
+      depends_on:
+        sql:
+          condition: service_healthy
+      volumes:
+        - ./sql:/sql:ro
+      entrypoint:
+        - bash
+        - -lc
+        - >
+          /opt/mssql-tools18/bin/sqlcmd -S sql -U sa -P Your_strong_Password123 -C -i /sql/init.sql
+          || /opt/mssql-tools/bin/sqlcmd  -S sql -U sa -P Your_strong_Password123 -C -i /sql/init.sql
+      restart: "no"
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite
+    container_name: azurite
+    command: "azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0"
+    ports: ["10000:10000", "10001:10001", "10002:10002"]
+
+  cosmos:
+    image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:latest
+    container_name: cosmos
+    ports:
+      - "8081:8081"         # HTTPS data explorer / endpoint
+      - "10250-10255:10250-10255"
+    environment:
+      - AZURE_COSMOS_EMULATOR_PARTITION_COUNT=2
+      - AZURE_COSMOS_EMULATOR_ENABLE_DATA_PERSISTENCE=true
+    healthcheck:
+      test: ["CMD", "curl", "-k", "https://localhost:8081/_explorer/index.html"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+
+  api:
+    build:
+      context: .
+      dockerfile: Api/Dockerfile
+    container_name: api
+    depends_on:
+        sql:
+            condition: service_healthy
+        azurite:
+            condition: service_started
+        cosmos:
+            condition: service_healthy
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      # SQL read model
+      - ConnectionStrings__Sql=Server=sql;Database=BuyMyHouse;User Id=sa;Password=Your_strong_Password123;TrustServerCertificate=True;
+      # Storage (Azurite) blobs + queues
+      - ConnectionStrings__Storage=DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;QueueEndpoint=http://azurite:10001/devstoreaccount1;TableEndpoint=http://azurite:10002/devstoreaccount1
+      - Storage__Container=documents
+      # Cosmos Emulator
+      - Cosmos__Endpoint=https://cosmos:8081/
+      - Cosmos__Key=C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==
+      - Cosmos__Database=mortgage
+      - Cosmos__Container=applications
+      - Cosmos__Emulator=true
+      # Messaging via Storage Queue (local)
+      - Messaging__Provider=StorageQueue
+      - Messaging__QueueName=emails
+    ports: ["8080:8080"]
+
+  functions:
+    build:
+      context: .
+      dockerfile: Functions/Dockerfile
+    container_name: functions
+    depends_on: 
+        sql:
+            condition: service_healthy
+        azurite:
+            condition: service_started
+        cosmos:
+            condition: service_healthy
+    environment:
+      # Required by Functions host (uses Azurite)
+      - AzureWebJobsStorage=DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;QueueEndpoint=http://azurite:10001/devstoreaccount1;TableEndpoint=http://azurite:10002/devstoreaccount1
+      # SQL for read model projection
+      - ConnectionStrings__Sql=Server=sql;Database=BuyMyHouse;User Id=sa;Password=Your_strong_Password123;TrustServerCertificate=True;
+      # Storage client for blobs/queues
+      - ConnectionStrings__Storage=DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;QueueEndpoint=http://azurite:10001/devstoreaccount1;TableEndpoint=http://azurite:10002/devstoreaccount1
+      - Storage__Container=documents
+      # Cosmos Emulator
+      - Cosmos__Endpoint=https://cosmos:8081/
+      - Cosmos__Key=C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==
+      - Cosmos__Database=mortgage
+      - Cosmos__Container=applications
+      - Cosmos__Emulator=true
+      # Timer schedule: every minute (demo)
+      - Timer__OfferCron=0 */1 * * * *
+      # Messaging via Storage Queue
+      - Messaging__Provider=StorageQueue
+      - Messaging__QueueName=emails
+      # Disable ServiceBus function (we don't include it here); enable Queue-based sender
+      - AzureWebJobs_EmailSenderQueue_Disabled=false
+      # Dev email (writes to console)
+      - Email__Provider=Dev
+      - Application__OfferValidityHours=72
+      - Storage__PublicBlobHost=localhost
+    ports: ["7071:80"]
